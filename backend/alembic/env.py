@@ -1,7 +1,6 @@
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import pool
 
 from app.core.config import get_settings
 from app.core.database import create_db_engine
@@ -10,7 +9,7 @@ from app.models import Base  # noqa: F401 - registers all models on Base.metadat
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 
@@ -32,16 +31,24 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    connectable = create_db_engine(get_url())
-    with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-            compare_type=True,
-        )
-        with context.begin_transaction():
-            context.run_migrations()
-    connectable.dispose()
+    app_settings = get_settings()
+    connectable = create_db_engine(
+        app_settings.effective_database_url,
+        settings=app_settings,
+        use_null_pool=True,
+        apply_timeouts=False,
+    )
+    try:
+        with connectable.connect() as connection:
+            context.configure(
+                connection=connection,
+                target_metadata=target_metadata,
+                compare_type=True,
+            )
+            with context.begin_transaction():
+                context.run_migrations()
+    finally:
+        connectable.dispose()
 
 
 if context.is_offline_mode():

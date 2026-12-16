@@ -151,7 +151,7 @@ def get_storage_service(
             settings.SUPABASE_STORAGE_BUCKET.strip(),
         )
 
-    if settings.ENVIRONMENT.lower() == "development":
+    if settings.ENVIRONMENT.strip().lower() == "development":
         backend_root = Path(__file__).resolve().parents[2]
         return LocalPrivateStorageService(backend_root / settings.LOCAL_STORAGE_DIR)
 

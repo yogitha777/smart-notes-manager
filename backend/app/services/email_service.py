@@ -15,7 +15,7 @@ def send_password_reset_email(
     Returns True if an email was sent via SMTP, False if logged in local dev mode.
     """
     if not settings.SMTP_HOST.strip():
-        if settings.DEBUG and settings.ENVIRONMENT.lower() == "development":
+        if settings.DEBUG and settings.ENVIRONMENT.strip().lower() == "development":
             logger.info(
                 "Password reset link generated for %s (SMTP not configured): %s",
                 recipient_email,
@@ -40,7 +40,11 @@ def send_password_reset_email(
         f"If you did not request this, you can safely ignore this email."
     )
 
-    with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=15) as server:
+    with smtplib.SMTP(
+        settings.SMTP_HOST,
+        settings.SMTP_PORT,
+        timeout=settings.SMTP_TIMEOUT_SECONDS,
+    ) as server:
         if settings.SMTP_USE_TLS:
             server.starttls()
         if settings.SMTP_USER and settings.SMTP_PASSWORD:
@@ -48,3 +52,20 @@ def send_password_reset_email(
         server.send_message(message)
 
     return True
+
+
+def send_password_reset_email_safe(
+    recipient_email: str, reset_url: str, settings: Settings
+) -> bool:
+    """
+    Send a password reset email via SMTP without letting SMTP outages crash or
+    reveal account existence in background/request handlers. Never logs tokens.
+    """
+    try:
+        return send_password_reset_email(recipient_email, reset_url, settings)
+    except Exception:
+        logger.exception(
+            "Failed to send password reset email via SMTP host '%s'.",
+            settings.SMTP_HOST,
+        )
+        return False

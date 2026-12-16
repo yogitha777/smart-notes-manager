@@ -6,35 +6,44 @@ import {
   setUnauthorizedHandler,
   TOKEN_STORAGE_KEY,
 } from "../api/client";
+import { performSessionHydration } from "./sessionHydration.js";
 
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [sessionError, setSessionError] = useState("");
 
   const clearLocalSession = useCallback(() => {
     setStoredToken(null);
     setUser(null);
+    setSessionError("");
   }, []);
 
   const hydrateSession = useCallback(async () => {
-    const token = getStoredToken();
-    if (!token) {
-      setUser(null);
-      setLoading(false);
-      return;
-    }
-
-    try {
-      const currentUser = await authApi.me();
-      setUser(currentUser);
-    } catch {
-      clearLocalSession();
-    } finally {
-      setLoading(false);
-    }
+    await performSessionHydration({
+      getToken: getStoredToken,
+      fetchCurrentUser: authApi.me,
+      onAuthenticated: (currentUser) => {
+        setUser(currentUser);
+        setSessionError("");
+      },
+      onClearSession: clearLocalSession,
+      onTransientError: (message) => {
+        setSessionError(message);
+      },
+      onFinally: () => {
+        setLoading(false);
+      },
+    });
   }, [clearLocalSession]);
+
+  const retrySession = useCallback(async () => {
+    setLoading(true);
+    setSessionError("");
+    await hydrateSession();
+  }, [hydrateSession]);
 
   useEffect(() => {
     setUnauthorizedHandler(clearLocalSession);
@@ -52,6 +61,7 @@ export function AuthProvider({ children }) {
       }
       if (!event.newValue) {
         setUser(null);
+        setSessionError("");
       } else {
         hydrateSession();
       }
@@ -65,6 +75,7 @@ export function AuthProvider({ children }) {
     const data = await authApi.login({ email, password });
     setStoredToken(data.access_token);
     setUser(data.user);
+    setSessionError("");
     return data.user;
   };
 
@@ -87,6 +98,7 @@ export function AuthProvider({ children }) {
     if (updatedUser) {
       setUser(updatedUser);
     }
+    setSessionError("");
   };
 
   return (
@@ -94,9 +106,12 @@ export function AuthProvider({ children }) {
       value={{
         user,
         loading,
+        sessionError,
         isAuthenticated: Boolean(user),
         login,
         logout,
+        retrySession,
+        clearLocalSession,
         setUser,
         refreshSession,
       }}

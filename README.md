@@ -46,11 +46,11 @@ A full-stack multi-user web application for organizing academic notes by subject
 
 ### 1. Create a Supabase Project
 1. Sign in to [Supabase](https://supabase.com/) and create a new project.
-2. **Database URL:** Go to **Project Settings → Database → Connection string (URI)**. Copy the PostgreSQL URI and format it for SQLAlchemy with psycopg v3:
+2. **Database URL:** Go to **Project Settings → Database → Connection string (URI)**. Use Supabase's IPv4-compatible **Session Pooler on port `5432`** (or direct PostgreSQL URI) formatted for SQLAlchemy with psycopg v3:
    ```text
-   postgresql+psycopg://postgres:<YOUR_DB_PASSWORD>@db.<YOUR_PROJECT_REF>.supabase.co:5432/postgres?sslmode=require
+   postgresql+psycopg://postgres.<YOUR_PROJECT_REF>:<YOUR_DB_PASSWORD>@aws-0-<REGION>.pooler.supabase.com:5432/postgres?sslmode=require
    ```
-   *(If using Supabase's Connection Pooler on port `6543`, use the pooler host and user format shown in your Supabase dashboard.)*
+   *(Do **not** use the Transaction Pooler on port `6543`: session-level timeouts, `DB_PREPARE_THRESHOLD=`, and PostgreSQL advisory locks require Session Pooler on port `5432` or a direct connection.)*
 3. **API URL & Service Role Key:** Go to **Project Settings → API** and copy:
    - **Project URL** -> `SUPABASE_URL`
    - **service_role secret key** -> `SUPABASE_SERVICE_ROLE_KEY` *(Keep this strictly in `backend/.env`; never expose it in `frontend/`.)*
@@ -64,19 +64,22 @@ cd backend
 copy .env.example .env
 ```
 Edit `backend/.env` and fill in:
-- `DATABASE_URL`
+- `ENVIRONMENT` (`development` locally; `production` when deployed) and `DEBUG` (`false` in production)
+- `FRONTEND_ORIGIN` (in production, comma-separated `https://` origin(s) with no wildcards or localhost)
+- `DATABASE_URL` (Supabase Session Pooler port `5432`) and optional `DB_POOL_*` / timeout settings (`DB_PREPARE_THRESHOLD=` empty to disable client prepared statements for PgBouncer compatibility)
 - `SUPABASE_URL`
 - `SUPABASE_SERVICE_ROLE_KEY`
 - `SUPABASE_STORAGE_BUCKET`
 - `JWT_SECRET_KEY` (generate a strong random string, e.g., `python -c "import secrets; print(secrets.token_urlsafe(48))"`)
-- Optional SMTP settings (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`) for password reset emails in production.
+- Optional SMTP settings (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_USE_TLS`, `SMTP_TIMEOUT_SECONDS`) for password reset emails in production.
+- Proxy / rate-limit settings (`RATE_LIMIT_ENABLED`, `TRUST_PROXY_HEADERS`, `TRUSTED_PROXY_COUNT`) and upload/PDF limits (`MAX_UPLOAD_SIZE_MB`, `MAX_FILES_PER_UPLOAD`, `MAX_BATCH_UPLOAD_SIZE_MB`, `MAX_IMAGE_PIXELS`, `MAX_GENERATED_PDF_PAGES`, `MAX_GENERATED_PDF_SIZE_MB`).
 
 ### 3. Configure Frontend Environment
 ```powershell
 cd frontend
 copy .env.example .env
 ```
-Default `VITE_API_BASE_URL=http://127.0.0.1:8000` works out of the box for local development.
+Default `VITE_API_BASE_URL=http://127.0.0.1:8000` works out of the box for local development. For production builds (e.g., Vercel), `VITE_API_BASE_URL` is **required** and must be set to your backend's absolute `https://` origin URL (with SPA rewrites configured via [frontend/vercel.json](frontend/vercel.json)).
 
 ---
 
@@ -91,6 +94,7 @@ pip install -r requirements.txt
 alembic upgrade head
 uvicorn app.main:app --reload --port 8000
 ```
+> **Deployment Order Note:** Always run `alembic upgrade head` (using Supabase Session Pooler on port `5432`) **before** starting the backend. Auth and user-search rate limiting depends on `rate_limit_buckets` and fails closed with HTTP `503` if migrations have not been applied. Behind a reverse proxy in production (e.g., Render), set `TRUST_PROXY_HEADERS=true` and `TRUSTED_PROXY_COUNT=1` (or the exact number of trusted proxy hops appending to `X-Forwarded-For`).
 Run backend automated tests:
 ```powershell
 cd backend

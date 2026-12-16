@@ -1,11 +1,13 @@
 from typing import Literal
 import uuid
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.orm import Session
 
+from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
+from app.core.rate_limit import enforce_endpoint_rate_limits
 from app.models.user import User
 from app.schemas.auth import MessageResponse
 from app.schemas.share import ShareCreateRequest, SharedWithMeItem, ShareSentResponse
@@ -16,10 +18,23 @@ router = APIRouter(prefix="/api/shares", tags=["Sharing"])
 
 @router.post("", response_model=ShareSentResponse, status_code=status.HTTP_201_CREATED)
 def create_share(
+    request: Request,
     payload: ShareCreateRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> ShareSentResponse:
+    enforce_endpoint_rate_limits(
+        request,
+        db,
+        settings,
+        ip_scope="shares_create_ip",
+        ip_limit=settings.RATE_LIMIT_SHARE_CREATE_IP_MAX,
+        window_seconds=300,
+        secondary_scope="shares_create_user",
+        secondary_identifier=str(current_user.id),
+        secondary_limit=settings.RATE_LIMIT_SHARE_CREATE_USER_MAX,
+    )
     return share_service.create_share(db, current_user, payload)
 
 

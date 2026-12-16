@@ -71,12 +71,23 @@ def test_user_search_privacy_and_validation(client: TestClient) -> None:
     _register_and_login(client, name="Bob", email="bob.recipient@example.com")
 
     # Requires authentication
-    assert client.get("/api/users/search?email=bob").status_code == 401
-    # Too short query rejected
-    assert client.get("/api/users/search?email=bo", headers=headers_a).status_code == 422
+    assert client.get("/api/users/search?email=bob.recipient@example.com").status_code == 401
 
-    # Finds other user without leaking sensitive fields; excludes self
-    res = client.get("/api/users/search?email=example.com", headers=headers_a)
+    # Partial, too-short, and invalid queries are rejected
+    assert client.get("/api/users/search?email=bo", headers=headers_a).status_code == 422
+    assert client.get("/api/users/search?email=bob", headers=headers_a).status_code == 422
+    assert client.get("/api/users/search?email=example.com", headers=headers_a).status_code == 422
+    assert client.get("/api/users/search?email=%%%", headers=headers_a).status_code == 422
+
+    # Valid-syntax wildcard email still performs exact matching only (returns empty list)
+    wildcard_res = client.get("/api/users/search?email=%@example.com", headers=headers_a)
+    assert wildcard_res.status_code == 200
+    assert wildcard_res.json() == []
+
+    # Exact email match (case-insensitive) finds the single user without leaking sensitive fields
+    res = client.get(
+        "/api/users/search?email=BOB.Recipient@Example.COM", headers=headers_a
+    )
     assert res.status_code == 200
     items = res.json()
     assert len(items) == 1
@@ -84,8 +95,17 @@ def test_user_search_privacy_and_validation(client: TestClient) -> None:
     assert items[0]["full_name"] == "Bob"
     assert set(items[0].keys()) == {"id", "full_name", "email"}
 
-    # Nonexistent match returns empty list
-    none_res = client.get("/api/users/search?email=nobody_xyz", headers=headers_a)
+    # Searching own exact email returns empty list (self excluded)
+    self_res = client.get(
+        "/api/users/search?email=alice.search@example.com", headers=headers_a
+    )
+    assert self_res.status_code == 200
+    assert self_res.json() == []
+
+    # Nonexistent valid email returns empty list
+    none_res = client.get(
+        "/api/users/search?email=nobody_xyz@example.com", headers=headers_a
+    )
     assert none_res.status_code == 200
     assert none_res.json() == []
 

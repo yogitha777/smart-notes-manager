@@ -10,7 +10,7 @@ import uuid
 from fastapi import HTTPException, UploadFile, status
 from PIL import Image, UnidentifiedImageError
 from pypdf import PdfReader
-from pypdf.errors import PdfReadError
+from pypdf.errors import FileNotDecryptedError, PdfReadError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -45,6 +45,7 @@ _ALLOWED_EXTENSIONS: dict[str, str] = {
     "png": "image/png",
     "pdf": "application/pdf",
 }
+_UPLOAD_CHUNK_SIZE = 64 * 1024  # 64 KiB bounded read chunks
 
 
 def sanitize_display_filename(raw_filename: str | None) -> str:
@@ -56,8 +57,55 @@ def sanitize_display_filename(raw_filename: str | None) -> str:
     return cleaned[:255]
 
 
+def _read_upload_bounded(
+    upload: UploadFile,
+    *,
+    max_file_bytes: int,
+    max_file_mb: int,
+    max_batch_bytes: int,
+    max_batch_mb: int,
+    batch_bytes_used: int,
+) -> bytes:
+    """Read an uploaded file in bounded chunks without buffering oversized payloads."""
+    chunks: list[bytes] = []
+    total_read = 0
+    try:
+        upload.file.seek(0)
+    except OSError:
+        pass
+
+    while True:
+        chunk = upload.file.read(_UPLOAD_CHUNK_SIZE)
+        if not chunk:
+            break
+        total_read += len(chunk)
+        if total_read > max_file_bytes:
+            raise ValueError(f"File exceeds the {max_file_mb} MB size limit.")
+        if batch_bytes_used + total_read > max_batch_bytes:
+            raise ValueError(
+                f"Combined upload batch exceeds the {max_batch_mb} MB limit."
+            )
+        chunks.append(chunk)
+
+    return b"".join(chunks)
+
+
+def _validate_image_dimensions(img: Image.Image, max_image_pixels: int) -> None:
+    """Reject empty or decompression-bomb image dimensions before pixel decoding."""
+    width, height = img.size
+    if width <= 0 or height <= 0:
+        raise ValueError("Image has invalid zero dimensions.")
+    if width * height > max_image_pixels:
+        raise ValueError(
+            f"Image resolution exceeds the maximum allowed {max_image_pixels:,} pixels."
+        )
+
+
 def _validate_file_content(
-    filename: str, content: bytes, max_bytes: int
+    filename: str,
+    content: bytes,
+    max_bytes: int,
+    max_image_pixels: int = 25_000_000,
 ) -> tuple[str, str]:
     """
     Validate extension, file size, magic bytes, and structural readability.
@@ -85,9 +133,18 @@ def _validate_file_content(
             with Image.open(io.BytesIO(content)) as img:
                 if img.format != "JPEG":
                     raise ValueError("File content is not a valid JPEG image.")
+                _validate_image_dimensions(img, max_image_pixels)
                 img.verify()
+        except Image.DecompressionBombError as exc:
+            raise ValueError(
+                "Image exceeds maximum safe pixel dimensions (decompression bomb protection)."
+            ) from exc
         except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
-            if isinstance(exc, ValueError) and "valid JPEG" in str(exc):
+            if isinstance(exc, ValueError) and (
+                "valid JPEG" in str(exc)
+                or "dimensions" in str(exc)
+                or "resolution" in str(exc)
+            ):
                 raise
             raise ValueError("Corrupted or invalid JPEG image file.") from exc
         return ext, canonical_mime
@@ -99,9 +156,18 @@ def _validate_file_content(
             with Image.open(io.BytesIO(content)) as img:
                 if img.format != "PNG":
                     raise ValueError("File content is not a valid PNG image.")
+                _validate_image_dimensions(img, max_image_pixels)
                 img.verify()
+        except Image.DecompressionBombError as exc:
+            raise ValueError(
+                "Image exceeds maximum safe pixel dimensions (decompression bomb protection)."
+            ) from exc
         except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
-            if isinstance(exc, ValueError) and "valid PNG" in str(exc):
+            if isinstance(exc, ValueError) and (
+                "valid PNG" in str(exc)
+                or "dimensions" in str(exc)
+                or "resolution" in str(exc)
+            ):
                 raise
             raise ValueError("Corrupted or invalid PNG image file.") from exc
         return ext, canonical_mime
@@ -112,10 +178,18 @@ def _validate_file_content(
         raise ValueError("File content does not match a valid PDF document.")
     try:
         reader = PdfReader(io.BytesIO(content))
+        if reader.is_encrypted:
+            raise ValueError("Encrypted or password-protected PDF files are not supported.")
         if len(reader.pages) < 1:
             raise ValueError("PDF document contains no pages.")
+    except (FileNotDecryptedError,) as exc:
+        raise ValueError(
+            "Encrypted or password-protected PDF files are not supported."
+        ) from exc
     except (PdfReadError, Exception) as exc:  # noqa: BLE001
-        if isinstance(exc, ValueError) and "contains no pages" in str(exc):
+        if isinstance(exc, ValueError) and (
+            "contains no pages" in str(exc) or "Encrypted or password-protected" in str(exc)
+        ):
             raise
         raise ValueError("Corrupted or unreadable PDF document.") from exc
 
@@ -196,7 +270,7 @@ def list_subject_files(
     )
 
 
-async def upload_files_to_subject(
+def upload_files_to_subject(
     db: Session,
     storage: BaseStorageService,
     settings: Settings,
@@ -217,6 +291,15 @@ async def upload_files_to_subject(
             detail="Please select at least one file to upload.",
         )
 
+    if len(uploads) > settings.MAX_FILES_PER_UPLOAD:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Too many files in a single upload. Maximum allowed is "
+                f"{settings.MAX_FILES_PER_UPLOAD} files."
+            ),
+        )
+
     existing_hashes = set(
         db.scalars(
             select(UploadedFile.sha256_hash).where(
@@ -235,6 +318,8 @@ async def upload_files_to_subject(
     )
 
     max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+    max_batch_bytes = settings.MAX_BATCH_UPLOAD_SIZE_MB * 1024 * 1024
+    batch_bytes_used = 0
     results: list[BatchUploadItemResult] = []
     succeeded_count = 0
     failed_count = 0
@@ -243,7 +328,24 @@ async def upload_files_to_subject(
     for upload in uploads:
         display_name = sanitize_display_filename(upload.filename)
         try:
-            content = await upload.read()
+            content = _read_upload_bounded(
+                upload,
+                max_file_bytes=max_bytes,
+                max_file_mb=settings.MAX_UPLOAD_SIZE_MB,
+                max_batch_bytes=max_batch_bytes,
+                max_batch_mb=settings.MAX_BATCH_UPLOAD_SIZE_MB,
+                batch_bytes_used=batch_bytes_used,
+            )
+        except ValueError as exc:
+            results.append(
+                BatchUploadItemResult(
+                    filename=display_name,
+                    status="failed",
+                    error=str(exc),
+                )
+            )
+            failed_count += 1
+            continue
         except Exception as exc:  # noqa: BLE001
             results.append(
                 BatchUploadItemResult(
@@ -255,9 +357,14 @@ async def upload_files_to_subject(
             failed_count += 1
             continue
 
+        batch_bytes_used += len(content)
+
         try:
             file_type, mime_type = _validate_file_content(
-                display_name, content, max_bytes
+                display_name,
+                content,
+                max_bytes,
+                max_image_pixels=settings.MAX_IMAGE_PIXELS,
             )
         except ValueError as exc:
             results.append(

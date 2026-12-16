@@ -16,6 +16,8 @@ const RESOURCE_LABELS = {
   file: "Uploaded Note File",
 };
 
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 export default function ShareModal({
   isOpen,
   resourceType,
@@ -24,8 +26,8 @@ export default function ShareModal({
   onClose,
 }) {
   const [query, setQuery] = useState("");
-  const [candidates, setCandidates] = useState([]);
   const [searching, setSearching] = useState(false);
+  const [searchAttempted, setSearchAttempted] = useState(false);
 
   const [selectedRecipient, setSelectedRecipient] = useState(null);
   const [sharing, setSharing] = useState(false);
@@ -53,7 +55,7 @@ export default function ShareModal({
   useEffect(() => {
     if (isOpen) {
       setQuery("");
-      setCandidates([]);
+      setSearchAttempted(false);
       setSelectedRecipient(null);
       setError("");
       setSuccess("");
@@ -61,39 +63,41 @@ export default function ShareModal({
     }
   }, [isOpen, loadActiveShares]);
 
-  useEffect(() => {
-    if (!isOpen) return;
+  if (!isOpen) return null;
+
+  const handleFindRecipient = async (e) => {
+    e.preventDefault();
     const trimmed = query.trim();
-    if (trimmed.length < 3) {
-      setCandidates([]);
+    setError("");
+    setSuccess("");
+    setSearchAttempted(false);
+
+    if (!EMAIL_PATTERN.test(trimmed)) {
+      setError("Please enter a complete, valid email address.");
       return;
     }
 
-    let active = true;
-    const timer = setTimeout(async () => {
-      setSearching(true);
-      try {
-        const results = await usersApi.searchByEmail(trimmed);
-        if (active) setCandidates(results);
-      } catch {
-        if (active) setCandidates([]);
-      } finally {
-        if (active) setSearching(false);
+    setSearching(true);
+    try {
+      const results = await usersApi.searchByEmail(trimmed);
+      if (results.length > 0) {
+        setSelectedRecipient(results[0]);
+      } else {
+        setSelectedRecipient(null);
+        setSearchAttempted(true);
       }
-    }, 200);
-
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [isOpen, query]);
-
-  if (!isOpen) return null;
+    } catch (err) {
+      setSelectedRecipient(null);
+      setError(err.message || "Unable to look up registered user.");
+    } finally {
+      setSearching(false);
+    }
+  };
 
   const handleConfirmShare = async () => {
     const targetEmail = selectedRecipient?.email || query.trim();
     if (!targetEmail) {
-      setError("Please search for and select a registered user email.");
+      setError("Please look up and confirm a registered user email.");
       return;
     }
 
@@ -110,8 +114,8 @@ export default function ShareModal({
         `Shared "${resourceName}" with ${created.recipient_name} (${created.recipient_email}).`
       );
       setSelectedRecipient(null);
+      setSearchAttempted(false);
       setQuery("");
-      setCandidates([]);
       await loadActiveShares();
     } catch (err) {
       setError(err.message || "Unable to share resource.");
@@ -136,11 +140,6 @@ export default function ShareModal({
       setRevokingId("");
     }
   };
-
-  const canUseDirectEmail =
-    !selectedRecipient &&
-    query.trim().includes("@") &&
-    query.trim().length >= 5;
 
   return (
     <div
@@ -194,82 +193,50 @@ export default function ShareModal({
           </div>
         )}
 
-        {/* Step 1: Search user OR Step 2: Confirm recipient */}
+        {/* Step 1: Exact Email Lookup OR Step 2: Confirm recipient */}
         {!selectedRecipient ? (
-          <div className="space-y-3">
+          <form onSubmit={handleFindRecipient} className="space-y-3" noValidate>
             <div>
               <label
                 htmlFor="share-user-search"
                 className="block text-sm font-medium text-slate-700 mb-1.5"
               >
-                Find registered user by email
+                Recipient&apos;s exact registered email
               </label>
-              <div className="relative">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  id="share-user-search"
-                  type="email"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Type at least 3 characters of their email..."
-                  className="w-full rounded-xl border border-slate-300 pl-10 pr-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
-                />
+              <div className="flex flex-col sm:flex-row gap-2">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="share-user-search"
+                    type="email"
+                    value={query}
+                    onChange={(e) => {
+                      setQuery(e.target.value);
+                      if (searchAttempted) setSearchAttempted(false);
+                    }}
+                    placeholder="classmate@university.edu"
+                    className="w-full rounded-xl border border-slate-300 pl-10 pr-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={searching || !query.trim()}
+                  className="rounded-xl bg-indigo-600 text-white px-4 py-2.5 text-sm font-medium hover:bg-indigo-700 disabled:opacity-60 cursor-pointer shrink-0"
+                >
+                  {searching ? "Finding..." : "Find user"}
+                </button>
               </div>
+              <p className="text-[11px] text-slate-400 mt-1.5">
+                Enter the recipient&apos;s complete email address to verify their account.
+              </p>
             </div>
 
-            {searching && (
-              <p className="text-xs text-slate-500">Searching registered users...</p>
-            )}
-
-            {!searching && query.trim().length >= 3 && candidates.length > 0 && (
-              <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200 bg-slate-50 max-h-44 overflow-y-auto">
-                {candidates.map((candidate) => (
-                  <li key={candidate.id}>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedRecipient(candidate);
-                        setError("");
-                      }}
-                      className="w-full px-3.5 py-2.5 text-left hover:bg-indigo-50 flex items-center justify-between gap-2 cursor-pointer"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-slate-900 truncate">
-                          {candidate.full_name}
-                        </p>
-                        <p className="text-xs text-slate-500 truncate">
-                          {candidate.email}
-                        </p>
-                      </div>
-                      <span className="text-xs font-medium text-indigo-600 shrink-0">
-                        Select
-                      </span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-
-            {!searching && query.trim().length >= 3 && candidates.length === 0 && (
-              <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs text-slate-600 flex items-center justify-between gap-2">
-                <span>No matching user found in search results.</span>
-                {canUseDirectEmail && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSelectedRecipient({
-                        full_name: query.trim(),
-                        email: query.trim(),
-                      })
-                    }
-                    className="font-medium text-indigo-600 hover:underline shrink-0 cursor-pointer"
-                  >
-                    Try email anyway
-                  </button>
-                )}
+            {searchAttempted && !searching && (
+              <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs text-slate-600">
+                No other registered user found with that exact email address.
               </div>
             )}
-          </div>
+          </form>
         ) : (
           <div className="rounded-xl bg-indigo-50 border border-indigo-200 p-4 space-y-3">
             <div className="flex items-start gap-2.5">

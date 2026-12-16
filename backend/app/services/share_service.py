@@ -15,80 +15,135 @@ from app.models.user import User
 from app.schemas.share import ShareCreateRequest, SharedWithMeItem, ShareSentResponse
 
 
-def _resolve_target_metadata(
-    db: Session, share: Share
-) -> tuple[uuid.UUID, str, str, dict] | None:
+def _batch_resolve_target_metadata(
+    db: Session, shares: list[Share]
+) -> dict[uuid.UUID, tuple[uuid.UUID, str, str, dict]]:
     """
-    Resolve target resource metadata for a Share record.
-    Returns (resource_id, resource_name, subject_name, extra) or None if stale.
+    Batch-resolve target resource metadata for a list of Share records using
+    bounded IN/GROUP BY queries (eliminates per-share N+1 queries).
+    Returns {share_id: (resource_id, resource_name, subject_name, extra)}.
     """
-    if share.resource_type == "subject" and share.subject_id is not None:
-        subject = db.get(Subject, share.subject_id)
-        if subject is None:
-            return None
-        file_count = int(
-            db.scalar(
-                select(func.count(UploadedFile.id)).where(
-                    UploadedFile.subject_id == subject.id
+    if not shares:
+        return {}
+
+    direct_subject_ids = {
+        s.subject_id
+        for s in shares
+        if s.resource_type == "subject" and s.subject_id is not None
+    }
+    file_ids = {
+        s.file_id for s in shares if s.resource_type == "file" and s.file_id is not None
+    }
+    pdf_ids = {
+        s.pdf_id for s in shares if s.resource_type == "pdf" and s.pdf_id is not None
+    }
+
+    files_by_id: dict[uuid.UUID, UploadedFile] = {}
+    if file_ids:
+        files_by_id = {
+            f.id: f
+            for f in db.scalars(
+                select(UploadedFile).where(UploadedFile.id.in_(file_ids))
+            ).all()
+        }
+
+    pdfs_by_id: dict[uuid.UUID, GeneratedPDF] = {}
+    if pdf_ids:
+        pdfs_by_id = {
+            p.id: p
+            for p in db.scalars(
+                select(GeneratedPDF).where(
+                    GeneratedPDF.id.in_(pdf_ids),
+                    GeneratedPDF.status == "ready",
                 )
+            ).all()
+        }
+
+    all_subject_ids = set(direct_subject_ids)
+    all_subject_ids.update(f.subject_id for f in files_by_id.values())
+    all_subject_ids.update(p.subject_id for p in pdfs_by_id.values())
+
+    subjects_by_id: dict[uuid.UUID, Subject] = {}
+    if all_subject_ids:
+        subjects_by_id = {
+            subj.id: subj
+            for subj in db.scalars(
+                select(Subject).where(Subject.id.in_(all_subject_ids))
+            ).all()
+        }
+
+    file_counts_by_subject: dict[uuid.UUID, int] = {}
+    ready_pdf_subject_ids: set[uuid.UUID] = set()
+    if direct_subject_ids:
+        count_rows = db.execute(
+            select(UploadedFile.subject_id, func.count(UploadedFile.id))
+            .where(UploadedFile.subject_id.in_(direct_subject_ids))
+            .group_by(UploadedFile.subject_id)
+        ).all()
+        file_counts_by_subject = {row[0]: int(row[1]) for row in count_rows}
+
+        ready_pdf_subject_ids = set(
+            db.scalars(
+                select(GeneratedPDF.subject_id).where(
+                    GeneratedPDF.subject_id.in_(direct_subject_ids),
+                    GeneratedPDF.status == "ready",
+                )
+            ).all()
+        )
+
+    resolved: dict[uuid.UUID, tuple[uuid.UUID, str, str, dict]] = {}
+    for share in shares:
+        if share.resource_type == "subject" and share.subject_id is not None:
+            subject = subjects_by_id.get(share.subject_id)
+            if subject is None:
+                continue
+            resolved[share.id] = (
+                subject.id,
+                subject.name,
+                subject.name,
+                {
+                    "subject_id": subject.id,
+                    "file_count": file_counts_by_subject.get(subject.id, 0),
+                    "has_ready_pdf": subject.id in ready_pdf_subject_ids,
+                },
             )
-            or 0
-        )
-        ready_pdf_id = db.scalar(
-            select(GeneratedPDF.id).where(
-                GeneratedPDF.subject_id == subject.id,
-                GeneratedPDF.status == "ready",
+        elif share.resource_type == "file" and share.file_id is not None:
+            uploaded = files_by_id.get(share.file_id)
+            if uploaded is None:
+                continue
+            subject = subjects_by_id.get(uploaded.subject_id)
+            if subject is None:
+                continue
+            resolved[share.id] = (
+                uploaded.id,
+                uploaded.original_filename,
+                subject.name,
+                {
+                    "subject_id": subject.id,
+                    "file_type": uploaded.file_type,
+                    "file_size_bytes": uploaded.file_size_bytes,
+                },
             )
-        )
-        return (
-            subject.id,
-            subject.name,
-            subject.name,
-            {
-                "subject_id": subject.id,
-                "file_count": file_count,
-                "has_ready_pdf": ready_pdf_id is not None,
-            },
-        )
+        elif share.resource_type == "pdf" and share.pdf_id is not None:
+            pdf = pdfs_by_id.get(share.pdf_id)
+            if pdf is None:
+                continue
+            subject = subjects_by_id.get(pdf.subject_id)
+            if subject is None:
+                continue
+            resolved[share.id] = (
+                pdf.id,
+                pdf.filename,
+                subject.name,
+                {
+                    "subject_id": subject.id,
+                    "file_type": "pdf",
+                    "file_size_bytes": pdf.file_size_bytes,
+                    "page_count": pdf.page_count,
+                },
+            )
 
-    if share.resource_type == "file" and share.file_id is not None:
-        uploaded = db.get(UploadedFile, share.file_id)
-        if uploaded is None:
-            return None
-        subject = db.get(Subject, uploaded.subject_id)
-        if subject is None:
-            return None
-        return (
-            uploaded.id,
-            uploaded.original_filename,
-            subject.name,
-            {
-                "subject_id": subject.id,
-                "file_type": uploaded.file_type,
-                "file_size_bytes": uploaded.file_size_bytes,
-            },
-        )
-
-    if share.resource_type == "pdf" and share.pdf_id is not None:
-        pdf = db.get(GeneratedPDF, share.pdf_id)
-        if pdf is None or pdf.status != "ready":
-            return None
-        subject = db.get(Subject, pdf.subject_id)
-        if subject is None:
-            return None
-        return (
-            pdf.id,
-            pdf.filename,
-            subject.name,
-            {
-                "subject_id": subject.id,
-                "file_type": "pdf",
-                "file_size_bytes": pdf.file_size_bytes,
-                "page_count": pdf.page_count,
-            },
-        )
-
-    return None
+    return resolved
 
 
 def create_share(
@@ -217,9 +272,12 @@ def list_sent_shares(
             )
 
     rows = db.execute(stmt).all()
+    meta_by_share = _batch_resolve_target_metadata(
+        db, [share for share, _recipient in rows]
+    )
     items: list[ShareSentResponse] = []
     for share, recipient in rows:
-        meta = _resolve_target_metadata(db, share)
+        meta = meta_by_share.get(share.id)
         if meta is None:
             continue
         target_id, resource_name, subject_name, _extra = meta
@@ -248,9 +306,12 @@ def list_received_shares(db: Session, recipient: User) -> list[SharedWithMeItem]
         .order_by(Share.created_at.desc())
     ).all()
 
+    meta_by_share = _batch_resolve_target_metadata(
+        db, [share for share, _owner in rows]
+    )
     items: list[SharedWithMeItem] = []
     for share, owner in rows:
-        meta = _resolve_target_metadata(db, share)
+        meta = meta_by_share.get(share.id)
         if meta is None:
             continue
         target_id, resource_name, subject_name, extra = meta

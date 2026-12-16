@@ -102,9 +102,16 @@ def list_subjects(
     stmt = select(Subject).where(Subject.user_id == user.id)
 
     if search and search.strip():
-        pattern = f"%{search.strip()}%"
+        escaped = (
+            search.strip()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        pattern = f"%{escaped}%"
         stmt = stmt.where(
-            Subject.name.ilike(pattern) | Subject.description.ilike(pattern)
+            Subject.name.ilike(pattern, escape="\\")
+            | Subject.description.ilike(pattern, escape="\\")
         )
 
     if sort_by == "alphabetical":

@@ -1,5 +1,15 @@
-const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, "") || "http://127.0.0.1:8000";
+import { resolveApiBaseUrl } from "./envConfig.js";
+
+const RAW_API_BASE_URL =
+  typeof import.meta !== "undefined" && import.meta.env
+    ? import.meta.env.VITE_API_BASE_URL
+    : undefined;
+const IS_PROD_BUILD =
+  typeof import.meta !== "undefined" && import.meta.env
+    ? Boolean(import.meta.env.PROD)
+    : false;
+
+const API_BASE_URL = resolveApiBaseUrl(RAW_API_BASE_URL, IS_PROD_BUILD);
 
 export const TOKEN_STORAGE_KEY = "smart_notes_access_token";
 
@@ -10,10 +20,16 @@ export function setUnauthorizedHandler(handler) {
 }
 
 export function getStoredToken() {
+  if (typeof localStorage === "undefined") {
+    return null;
+  }
   return localStorage.getItem(TOKEN_STORAGE_KEY);
 }
 
 export function setStoredToken(token) {
+  if (typeof localStorage === "undefined") {
+    return;
+  }
   if (token) {
     localStorage.setItem(TOKEN_STORAGE_KEY, token);
   } else {
@@ -21,11 +37,38 @@ export function setStoredToken(token) {
   }
 }
 
-function extractErrorMessage(data, fallbackStatus) {
-  if (!data) {
-    return `Request failed (${fallbackStatus})`;
+export async function parseJsonSafely(response) {
+  const contentType = (response?.headers?.get?.("content-type") || "").toLowerCase();
+  if (!contentType.includes("application/json")) {
+    return null;
   }
-  if (typeof data.detail === "string") {
+  try {
+    if (typeof response.text === "function") {
+      const rawText = await response.text();
+      if (!rawText || !rawText.trim()) {
+        return null;
+      }
+      return JSON.parse(rawText);
+    }
+    if (typeof response.json === "function") {
+      return await response.json();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function extractErrorMessage(data, fallbackStatus) {
+  const genericFallback =
+    fallbackStatus >= 500
+      ? `Server unavailable (${fallbackStatus}). Please try again later.`
+      : `Request failed (${fallbackStatus})`;
+
+  if (!data || typeof data !== "object") {
+    return genericFallback;
+  }
+  if (typeof data.detail === "string" && data.detail.trim()) {
     return data.detail;
   }
   if (Array.isArray(data.detail) && data.detail.length > 0) {
@@ -36,10 +79,10 @@ function extractErrorMessage(data, fallbackStatus) {
       })
       .join(" ");
   }
-  if (typeof data.message === "string") {
+  if (typeof data.message === "string" && data.message.trim()) {
     return data.message;
   }
-  return `Request failed (${fallbackStatus})`;
+  return genericFallback;
 }
 
 export async function apiRequest(path, options = {}) {
@@ -64,11 +107,7 @@ export async function apiRequest(path, options = {}) {
         : JSON.stringify(body),
   });
 
-  let data = null;
-  const contentType = response.headers.get("content-type") || "";
-  if (contentType.includes("application/json")) {
-    data = await response.json();
-  }
+  const data = await parseJsonSafely(response);
 
   if (!response.ok) {
     if (response.status === 401 && token && typeof unauthorizedHandler === "function") {
@@ -151,8 +190,11 @@ async function fetchProtectedBlob(path, { download = false } = {}) {
     if (response.status === 401 && token && typeof unauthorizedHandler === "function") {
       unauthorizedHandler();
     }
-    const data = await response.json().catch(() => null);
-    throw new Error(extractErrorMessage(data, response.status));
+    const data = await parseJsonSafely(response);
+    const error = new Error(extractErrorMessage(data, response.status));
+    error.status = response.status;
+    error.data = data;
+    throw error;
   }
 
   return response.blob();
@@ -181,7 +223,7 @@ export const filesApi = {
       }
     );
 
-    const data = await response.json().catch(() => null);
+    const data = await parseJsonSafely(response);
     if (response.status === 401 && token && typeof unauthorizedHandler === "function") {
       unauthorizedHandler();
     }

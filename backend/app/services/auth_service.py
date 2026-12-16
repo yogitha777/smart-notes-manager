@@ -1,7 +1,8 @@
 from datetime import datetime, timedelta, timezone
 
-from fastapi import HTTPException, status
+from fastapi import BackgroundTasks, HTTPException, status
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -16,7 +17,10 @@ from app.core.security import (
 from app.models.user import PasswordResetToken, User
 from app.schemas.auth import RegisterRequest
 from app.schemas.user import UserUpdateRequest
-from app.services.email_service import send_password_reset_email
+from app.services.email_service import (
+    send_password_reset_email,
+    send_password_reset_email_safe,
+)
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -40,7 +44,14 @@ def register_user(db: Session, payload: RegisterRequest) -> User:
         password_hash=hash_password(payload.password),
     )
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email address already exists.",
+        ) from exc
     db.refresh(user)
     return user
 
@@ -74,10 +85,15 @@ def logout_user(db: Session, user: User) -> None:
 
 
 def initiate_password_reset(
-    db: Session, email: str, settings: Settings
+    db: Session,
+    email: str,
+    settings: Settings,
+    background_tasks: BackgroundTasks | None = None,
 ) -> str | None:
     """
     Create a single-use, time-limited password reset token if the email exists.
+    Schedules SMTP delivery in the background when configured and catches SMTP errors
+    safely without revealing account existence.
     Returns a development reset link only when DEBUG=true, ENVIRONMENT=development,
     and SMTP is not configured.
     """
@@ -107,12 +123,24 @@ def initiate_password_reset(
 
     base_origin = settings.FRONTEND_ORIGIN.split(",")[0].strip().rstrip("/")
     reset_url = f"{base_origin}/reset-password?token={raw_token}"
-    sent_via_smtp = send_password_reset_email(user.email, reset_url, settings)
 
+    if settings.SMTP_HOST.strip():
+        if background_tasks is not None:
+            background_tasks.add_task(
+                send_password_reset_email_safe,
+                user.email,
+                reset_url,
+                settings,
+            )
+        else:
+            send_password_reset_email_safe(user.email, reset_url, settings)
+        return None
+
+    sent_via_smtp = send_password_reset_email(user.email, reset_url, settings)
     if (
         not sent_via_smtp
         and settings.DEBUG
-        and settings.ENVIRONMENT.lower() == "development"
+        and settings.ENVIRONMENT.strip().lower() == "development"
     ):
         return reset_url
     return None

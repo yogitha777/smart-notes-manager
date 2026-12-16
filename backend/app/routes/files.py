@@ -1,7 +1,15 @@
 from urllib.parse import quote
 import uuid
 
-from fastapi import APIRouter, Depends, File, Query, Response, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
@@ -35,7 +43,7 @@ def list_subject_files(
     response_model=BatchUploadResponse,
     status_code=status.HTTP_201_CREATED,
 )
-async def upload_subject_files(
+def upload_subject_files(
     subject_id: uuid.UUID,
     files: list[UploadFile] = File(...),
     current_user: User = Depends(get_current_user),
@@ -43,7 +51,7 @@ async def upload_subject_files(
     storage: BaseStorageService = Depends(get_storage_service),
     settings: Settings = Depends(get_settings),
 ) -> JSONResponse:
-    batch_result = await file_service.upload_files_to_subject(
+    batch_result = file_service.upload_files_to_subject(
         db=db,
         storage=storage,
         settings=settings,
@@ -53,7 +61,13 @@ async def upload_subject_files(
     )
 
     if batch_result.succeeded_count == 0:
-        status_code = status.HTTP_400_BAD_REQUEST
+        if any(
+            item.error and "combined upload batch exceeds" in item.error.lower()
+            for item in batch_result.results
+        ):
+            status_code = status.HTTP_413_CONTENT_TOO_LARGE
+        else:
+            status_code = status.HTTP_400_BAD_REQUEST
     elif batch_result.failed_count > 0:
         status_code = status.HTTP_207_MULTI_STATUS
     else:

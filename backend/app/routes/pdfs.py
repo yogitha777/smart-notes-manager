@@ -4,6 +4,7 @@ import uuid
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.orm import Session
 
+from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.models.user import User
@@ -31,12 +32,14 @@ def generate_pdf_for_subject(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     storage: BaseStorageService = Depends(get_storage_service),
+    settings: Settings = Depends(get_settings),
 ) -> GeneratedPDFResponse:
     return pdf_service.generate_subject_pdf(
         db=db,
         storage=storage,
         user=current_user,
         subject_id=subject_id,
+        settings=settings,
     )
 
 

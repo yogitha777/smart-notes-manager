@@ -18,6 +18,10 @@ depends_on: Union[str, Sequence[str], None] = ${repr(depends_on)}
 
 
 def upgrade() -> None:
+    # SECURITY CONVENTION (Supabase PostgreSQL):
+    # Every new application table created in `public` MUST enable Row Level Security
+    # (`ALTER TABLE public.<table_name> ENABLE ROW LEVEL SECURITY;`) without FORCE
+    # so PostgREST `anon`/`authenticated` Data API roles remain denied by default.
     ${upgrades if upgrades else "pass"}
 
 

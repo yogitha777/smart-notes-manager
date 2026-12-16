@@ -47,7 +47,16 @@ This file tracks module progress, architectural decisions, pending tasks, and kn
 
 ## Pending Tasks (Pre-Production Sign-off)
 - Complete manual two-account browser verification checklist.
-- Populate live Supabase credentials in `backend/.env` and apply `alembic upgrade head` against Supabase PostgreSQL before production deployment.
+- Populate live Supabase credentials in `backend/.env` and apply `alembic upgrade head` against Supabase PostgreSQL before starting or deploying the backend.
+
+---
+
+## Production Deployment & Security Conventions
+- **Migration-Before-Startup Ordering (Mandatory):** Always run `alembic upgrade head` (via Supabase Session Pooler port `5432`, never Transaction Pooler `6543`) **before** starting or reloading the FastAPI backend. Rate limiting uses the `rate_limit_buckets` table and intentionally fails closed (`503 Service Unavailable`) if the table is missing or the database is unreachable.
+- **Future Alembic Migrations (Mandatory RLS Convention):** Because Supabase exposes `public` tables to PostgREST roles unless locked down, every future migration creating a new table in `public` **must** execute `ALTER TABLE public.<table_name> ENABLE ROW LEVEL SECURITY;` (without `FORCE`, so the backend's `postgres` owner role continues bypassing RLS while `anon`/`authenticated` remain denied). See `backend/alembic/script.py.mako`.
+- **Trusted Proxy Assumptions (`TRUST_PROXY_HEADERS` & `TRUSTED_PROXY_COUNT`):**
+  - Keep `TRUST_PROXY_HEADERS=false` locally or whenever the backend is directly reachable without a reverse proxy so `X-Forwarded-For` / `X-Real-IP` cannot be spoofed.
+  - When deployed behind a trusted edge proxy that appends the connecting peer IP to `X-Forwarded-For` (e.g., Render with 1 hop: `TRUST_PROXY_HEADERS=true`, `TRUSTED_PROXY_COUNT=1`; Cloudflare + Render with 2 hops: `TRUSTED_PROXY_COUNT=2`), the rate limiter selects from the right side of the `X-Forwarded-For` chain (`ips[-TRUSTED_PROXY_COUNT]`) so client-prepended headers cannot bypass IP rate limits. Ensure the backend origin is not publicly reachable bypassing the proxy.
 
 ---
 
