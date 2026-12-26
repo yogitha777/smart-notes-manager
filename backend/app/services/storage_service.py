@@ -19,6 +19,36 @@ class StorageObjectNotFoundError(StorageError):
     """Raised when a requested object does not exist in private storage."""
 
 
+class StoragePayloadTooLargeError(StorageError):
+    """Raised when an object exceeds the storage bucket or server size limit (HTTP 413)."""
+
+
+def _is_payload_too_large_error(exc: Exception) -> bool:
+    """Detect HTTP 413 / payload-too-large errors from Supabase Storage exceptions."""
+    for attr in ("status_code", "status", "statusCode", "code"):
+        val = getattr(exc, attr, None)
+        if val in (413, "413"):
+            return True
+
+    to_dict = getattr(exc, "to_dict", None)
+    if callable(to_dict):
+        try:
+            payload = to_dict()
+            if isinstance(payload, dict) and payload.get("statusCode") in (413, "413"):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+
+    message = str(exc).lower()
+    return (
+        "payload too large" in message
+        or "exceeded the maximum allowed size" in message
+        or "statuscode: 413" in message
+        or "status code 413" in message
+        or "'statuscode': 413" in message
+    )
+
+
 class BaseStorageService(ABC):
     """Abstract interface for private object storage operations."""
 
@@ -103,6 +133,15 @@ class SupabaseStorageService(BaseStorageService):
                 file_options={"content-type": content_type, "upsert": "false"},
             )
         except Exception as exc:  # noqa: BLE001
+            if _is_payload_too_large_error(exc):
+                logger.warning(
+                    "Supabase upload rejected as payload too large (413) for %s: %s",
+                    storage_path,
+                    exc,
+                )
+                raise StoragePayloadTooLargeError(
+                    "The generated file exceeds the private storage bucket size limit."
+                ) from exc
             logger.error("Supabase upload failed for %s: %s", storage_path, exc)
             raise StorageError("Failed to upload file to private storage.") from exc
 

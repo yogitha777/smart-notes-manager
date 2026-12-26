@@ -28,6 +28,7 @@ from app.services.storage_service import (
     BaseStorageService,
     StorageError,
     StorageObjectNotFoundError,
+    StoragePayloadTooLargeError,
 )
 
 logger = logging.getLogger(__name__)
@@ -150,13 +151,25 @@ def _prepare_image_file(
     file_type: str,
     target_path: Path,
     max_image_pixels: int | None = None,
+    max_dimension: int | None = None,
+    jpeg_quality: int | None = None,
 ) -> tuple[int, int]:
     """
-    Normalize EXIF orientation and transparency onto an RGB canvas, write to a
-    temporary image file, and return (width, height) in pixels.
+    Normalize EXIF orientation, proportionally downscale oversized images, and
+    selectively encode for PDF embedding without modifying original uploads:
+    - PNG inputs stay lossless PNG (preserving transparency and crisp text/diagrams).
+    - JPEG inputs are encoded as RGB JPEG at configurable quality.
+    Returns (width, height) in pixels.
     """
+    defaults = get_settings()
     pixel_limit = (
-        max_image_pixels if max_image_pixels is not None else get_settings().MAX_IMAGE_PIXELS
+        max_image_pixels if max_image_pixels is not None else defaults.MAX_IMAGE_PIXELS
+    )
+    dim_limit = (
+        max_dimension if max_dimension is not None else defaults.PDF_IMAGE_MAX_DIMENSION
+    )
+    quality = (
+        jpeg_quality if jpeg_quality is not None else defaults.PDF_IMAGE_JPEG_QUALITY
     )
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
@@ -168,26 +181,43 @@ def _prepare_image_file(
                     f"Image exceeds safe pixel limit ({pixel_limit:,} pixels)."
                 )
             img = ImageOps.exif_transpose(img)
-            if img.mode in ("RGBA", "LA") or (
-                img.mode == "P" and "transparency" in img.info
-            ):
-                rgba = img.convert("RGBA")
-                background = Image.new("RGB", rgba.size, (255, 255, 255))
-                background.paste(rgba, mask=rgba.split()[-1])
-                rgb_img = background
-            elif img.mode != "RGB":
-                rgb_img = img.convert("RGB")
-            else:
-                rgb_img = img
-
-            width, height = rgb_img.size
+            width, height = img.size
             if width <= 0 or height <= 0:
                 raise PDFBuildError("Image has invalid zero dimensions.")
 
+            longest_side = max(width, height)
+            if longest_side > dim_limit:
+                scale = dim_limit / float(longest_side)
+                new_w = max(1, round(width * scale))
+                new_h = max(1, round(height * scale))
+                img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                width, height = img.size
+
+            has_transparency = img.mode in ("RGBA", "LA", "PA") or (
+                img.mode == "P" and "transparency" in img.info
+            )
+
             if file_type == "png":
-                rgb_img.save(target_path, format="PNG", optimize=True)
+                if has_transparency:
+                    out_img = img.convert("RGBA") if img.mode != "RGBA" else img
+                elif img.mode not in ("RGB", "L"):
+                    out_img = img.convert("RGB")
+                else:
+                    out_img = img
+                out_img.save(target_path, format="PNG", optimize=True, compress_level=9)
             else:
-                rgb_img.save(target_path, format="JPEG", quality=92, optimize=True)
+                if has_transparency:
+                    rgba = img.convert("RGBA")
+                    background = Image.new("RGB", rgba.size, (255, 255, 255))
+                    background.paste(rgba, mask=rgba.split()[-1])
+                    out_img = background
+                elif img.mode != "RGB":
+                    out_img = img.convert("RGB")
+                else:
+                    out_img = img
+                out_img.save(
+                    target_path, format="JPEG", quality=quality, optimize=True
+                )
             return width, height
     except PDFBuildError:
         raise
@@ -205,6 +235,8 @@ def _append_source_to_pdf(
     current_pages: int,
     max_pages: int,
     max_image_pixels: int,
+    max_image_dimension: int,
+    jpeg_quality: int,
 ) -> int:
     """
     Download and append a single eligible source file into `out_doc`, returning the
@@ -236,6 +268,8 @@ def _append_source_to_pdf(
                 file_row.file_type,
                 img_tmp,
                 max_image_pixels=max_image_pixels,
+                max_dimension=max_image_dimension,
+                jpeg_quality=jpeg_quality,
             )
             raw_bytes = b""
 
@@ -309,6 +343,8 @@ def _build_and_upload_consolidated_pdf(
     max_pages = settings.MAX_GENERATED_PDF_PAGES
     max_pdf_bytes = settings.MAX_GENERATED_PDF_SIZE_MB * 1024 * 1024
     max_image_pixels = settings.MAX_IMAGE_PIXELS
+    max_image_dimension = settings.PDF_IMAGE_MAX_DIMENSION
+    jpeg_quality = settings.PDF_IMAGE_JPEG_QUALITY
 
     with tempfile.TemporaryDirectory(prefix="smart_notes_pdf_") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
@@ -326,19 +362,28 @@ def _build_and_upload_consolidated_pdf(
                     current_pages=total_pages,
                     max_pages=max_pages,
                     max_image_pixels=max_image_pixels,
+                    max_image_dimension=max_image_dimension,
+                    jpeg_quality=jpeg_quality,
                 )
 
             if out_doc.page_count < 1:
                 raise PDFBuildError("Consolidated PDF produced zero pages.")
 
-            out_doc.save(str(output_path), garbage=4, deflate=True)
+            out_doc.save(
+                str(output_path),
+                garbage=4,
+                deflate=True,
+                deflate_images=True,
+                deflate_fonts=True,
+            )
         finally:
             out_doc.close()
 
         output_size = output_path.stat().st_size
         if output_size > max_pdf_bytes:
             raise PDFBuildError(
-                f"Generated PDF exceeds the {settings.MAX_GENERATED_PDF_SIZE_MB} MB output size limit."
+                f"Generated PDF exceeds the {settings.MAX_GENERATED_PDF_SIZE_MB} MB output size limit. "
+                "Try removing or splitting oversized files before regenerating."
             )
 
         # Verify output PDF readability and exact page count from disk before reading bytes
@@ -354,6 +399,14 @@ def _build_and_upload_consolidated_pdf(
         pdf_bytes = output_path.read_bytes()
         try:
             storage.upload_bytes(storage_path, pdf_bytes, "application/pdf")
+        except StoragePayloadTooLargeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=(
+                    "Generated PDF exceeds the private storage bucket size limit. "
+                    "Please remove or split large files and try again. Any previous PDF was preserved."
+                ),
+            ) from exc
         except StorageError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,

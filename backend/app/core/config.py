@@ -69,7 +69,9 @@ class Settings(BaseSettings):
     MAX_BATCH_UPLOAD_SIZE_MB: int = 100
     MAX_IMAGE_PIXELS: int = 25_000_000
     MAX_GENERATED_PDF_PAGES: int = 1000
-    MAX_GENERATED_PDF_SIZE_MB: int = 100
+    MAX_GENERATED_PDF_SIZE_MB: int = 45
+    PDF_IMAGE_MAX_DIMENSION: int = 2000
+    PDF_IMAGE_JPEG_QUALITY: int = 85
     LOCAL_STORAGE_DIR: str = ".local_private_storage"
 
     # Rate Limiting
@@ -125,6 +127,10 @@ class Settings(BaseSettings):
             raise ValueError("MAX_GENERATED_PDF_PAGES must be positive.")
         if self.MAX_GENERATED_PDF_SIZE_MB <= 0:
             raise ValueError("MAX_GENERATED_PDF_SIZE_MB must be positive.")
+        if self.PDF_IMAGE_MAX_DIMENSION <= 0:
+            raise ValueError("PDF_IMAGE_MAX_DIMENSION must be positive.")
+        if not 1 <= self.PDF_IMAGE_JPEG_QUALITY <= 95:
+            raise ValueError("PDF_IMAGE_JPEG_QUALITY must be between 1 and 95.")
         if self.SMTP_TIMEOUT_SECONDS <= 0:
             raise ValueError("SMTP_TIMEOUT_SECONDS must be positive.")
         if self.TRUSTED_PROXY_COUNT <= 0:

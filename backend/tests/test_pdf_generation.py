@@ -6,15 +6,19 @@ from fastapi.testclient import TestClient
 from PIL import Image
 import pymupdf
 from pypdf import PdfReader
+import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import Settings, get_settings
 from app.main import app as fastapi_app
 from app.models import GeneratedPDF, UploadedFile
 from app.services.storage_service import (
     BaseStorageService,
     LocalPrivateStorageService,
     StorageError,
+    StoragePayloadTooLargeError,
+    SupabaseStorageService,
     get_storage_service,
 )
 
@@ -345,3 +349,169 @@ def test_pdf_unauthorized_and_cross_user_isolation(client: TestClient) -> None:
         == 403
     )
     assert client.get(f"/api/pdfs/{pdf_id}/content", headers=headers_b).status_code == 403
+
+
+def test_image_optimization_downscales_preserves_png_transparency_and_originals(
+    client: TestClient,
+    db_session: Session,
+    storage_service: LocalPrivateStorageService,
+) -> None:
+    headers = _register_and_login(client, name="Maya", email="pdfopt@example.com")
+    subject_id = _create_subject(client, headers, "Computer Graphics")
+
+    portrait_jpg = _make_image_bytes("JPEG", (3000, 4000), color="darkblue")
+    landscape_png = _make_image_bytes(
+        "PNG", (2800, 2100), color=(20, 140, 220, 128), mode="RGBA"
+    )
+    small_diagram_png = _make_image_bytes("PNG", (400, 300), color="white", mode="RGB")
+
+    up = client.post(
+        f"/api/subjects/{subject_id}/files",
+        headers=headers,
+        files=[
+            ("files", ("01_portrait_scan.jpg", portrait_jpg, "image/jpeg")),
+            ("files", ("02_diagram_alpha.png", landscape_png, "image/png")),
+            ("files", ("03_small_diagram.png", small_diagram_png, "image/png")),
+        ],
+    )
+    assert up.status_code == 201
+    uploaded_rows = list(
+        db_session.scalars(
+            select(UploadedFile)
+            .where(UploadedFile.subject_id == uuid.UUID(subject_id))
+            .order_by(UploadedFile.original_filename.asc())
+        ).all()
+    )
+    assert len(uploaded_rows) == 3
+
+    optimized_settings = Settings(
+        _env_file=None,
+        PDF_IMAGE_MAX_DIMENSION=1200,
+        PDF_IMAGE_JPEG_QUALITY=80,
+    )
+    fastapi_app.dependency_overrides[get_settings] = lambda: optimized_settings
+    try:
+        gen = client.post(f"/api/subjects/{subject_id}/pdf/generate", headers=headers)
+    finally:
+        fastapi_app.dependency_overrides.pop(get_settings, None)
+
+    assert gen.status_code == 200
+    body = gen.json()
+    assert body["page_count"] == 3
+    pdf_id = body["id"]
+
+    content_res = client.get(f"/api/pdfs/{pdf_id}/content", headers=headers)
+    assert content_res.status_code == 200
+
+    with pymupdf.open(stream=content_res.content, filetype="pdf") as doc:
+        assert len(doc) == 3
+        assert doc[0].rect.width < doc[0].rect.height
+        assert doc[1].rect.width > doc[1].rect.height
+        assert doc[2].rect.width > doc[2].rect.height
+
+        jpg_images = doc[0].get_images(full=True)
+        assert len(jpg_images) == 1
+        jpg_xref, _, jpg_w, jpg_h, *_ = jpg_images[0]
+        assert (jpg_w, jpg_h) == (900, 1200)
+        assert doc.extract_image(jpg_xref)["ext"] == "jpeg"
+
+        png_images = doc[1].get_images(full=True)
+        assert len(png_images) == 1
+        png_xref, png_smask, png_w, png_h, *_ = png_images[0]
+        assert (png_w, png_h) == (1200, 900)
+        assert png_smask > 0
+        assert doc.extract_image(png_xref)["ext"] == "png"
+
+        small_images = doc[2].get_images(full=True)
+        assert len(small_images) == 1
+        small_xref, _, small_w, small_h, *_ = small_images[0]
+        assert (small_w, small_h) == (400, 300)
+        assert doc.extract_image(small_xref)["ext"] == "png"
+
+    # Original uploaded bytes and sizes in private storage remain untouched
+    assert storage_service.download_bytes(uploaded_rows[0].storage_path) == portrait_jpg
+    assert storage_service.download_bytes(uploaded_rows[1].storage_path) == landscape_png
+    assert storage_service.download_bytes(uploaded_rows[2].storage_path) == small_diagram_png
+    assert uploaded_rows[0].file_size_bytes == len(portrait_jpg)
+    assert uploaded_rows[1].file_size_bytes == len(landscape_png)
+    assert uploaded_rows[2].file_size_bytes == len(small_diagram_png)
+
+
+def test_storage_413_payload_too_large_preserves_existing_pdf(
+    client: TestClient,
+    db_session: Session,
+    storage_service: LocalPrivateStorageService,
+) -> None:
+    # 1. SupabaseStorageService maps upstream 413 error to StoragePayloadTooLargeError
+    class _FakeBucketClient:
+        def upload(self, path: str, file: bytes, file_options: dict) -> None:
+            raise RuntimeError(
+                "{'statusCode': 413, 'error': 'Payload too large', "
+                "'message': 'The object exceeded the maximum allowed size.'}"
+            )
+
+    class _FakeStorageRoot:
+        def from_(self, bucket: str) -> _FakeBucketClient:
+            return _FakeBucketClient()
+
+    class _FakeSupabaseClient:
+        storage = _FakeStorageRoot()
+
+    fake_supabase_storage = SupabaseStorageService.__new__(SupabaseStorageService)
+    fake_supabase_storage.bucket = "notes-private"
+    fake_supabase_storage._client = _FakeSupabaseClient()
+
+    with pytest.raises(StoragePayloadTooLargeError):
+        fake_supabase_storage.upload_bytes("u/generated_pdfs/s/doc.pdf", b"%PDF", "application/pdf")
+
+    # 2. HTTP endpoint returns 413 and preserves existing generated PDF + DB record
+    headers = _register_and_login(client, name="Rohan", email="pdf413@example.com")
+    subject_id = _create_subject(client, headers, "Distributed Systems")
+    pdf1 = _make_pdf_bytes([("Initial Notes", (595, 842))])
+
+    up1 = client.post(
+        f"/api/subjects/{subject_id}/files",
+        headers=headers,
+        files=[("files", ("v1.pdf", pdf1, "application/pdf"))],
+    )
+    assert up1.status_code == 201
+
+    gen_ok = client.post(f"/api/subjects/{subject_id}/pdf/generate", headers=headers)
+    assert gen_ok.status_code == 200
+    pdf_id = gen_ok.json()["id"]
+    prev_row = db_session.get(GeneratedPDF, uuid.UUID(pdf_id))
+    assert prev_row is not None
+    prev_storage_path = prev_row.storage_path
+    prev_bytes = storage_service.download_bytes(prev_storage_path)
+
+    class PayloadTooLargeStorage(BaseStorageService):
+        def __init__(self, inner: LocalPrivateStorageService) -> None:
+            self.inner = inner
+
+        def upload_bytes(self, storage_path: str, content: bytes, content_type: str) -> None:
+            raise StoragePayloadTooLargeError("Storage object exceeded maximum allowed size")
+
+        def download_bytes(self, storage_path: str) -> bytes:
+            return self.inner.download_bytes(storage_path)
+
+        def delete_objects(self, storage_paths: list[str]) -> None:
+            self.inner.delete_objects(storage_paths)
+
+    fastapi_app.dependency_overrides[get_storage_service] = lambda: PayloadTooLargeStorage(
+        storage_service
+    )
+    try:
+        fail_413 = client.post(f"/api/subjects/{subject_id}/pdf/generate", headers=headers)
+        assert fail_413.status_code == 413
+        assert "previous pdf was preserved" in fail_413.json()["detail"].lower()
+    finally:
+        fastapi_app.dependency_overrides[get_storage_service] = lambda: storage_service
+
+    db_session.expire_all()
+    restored = db_session.get(GeneratedPDF, uuid.UUID(pdf_id))
+    assert restored is not None
+    assert restored.storage_path == prev_storage_path
+    assert restored.page_count == 1
+    after_fail = client.get(f"/api/pdfs/{pdf_id}/content", headers=headers)
+    assert after_fail.status_code == 200
+    assert after_fail.content == prev_bytes
